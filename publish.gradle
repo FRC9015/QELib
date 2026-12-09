@@ -1,5 +1,7 @@
 import org.apache.tools.ant.filters.FixCrLfFilter
 import org.apache.tools.ant.filters.ReplaceTokens
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
 
 apply plugin: 'maven-publish'
 
@@ -7,7 +9,11 @@ ext.licenseFile = files("$rootDir/LICENSE.txt")
 
 def templateVendorFile = "QELib.json"
 
-def pubVersion = '0.0.1'
+def vendorFile = file(templateVendorFile)
+def vendorDefinition = new JsonSlurper().parse(vendorFile)
+def localVersion = providers.gradleProperty('qelibLocalVersion')
+def pubVersion = localVersion.getOrElse(vendorDefinition.version)
+def releasesRepo = layout.buildDirectory.dir('repos/releases')
 
 def outputsFolder = file("$buildDir/outputs")
 
@@ -16,6 +22,7 @@ def versionFile = file("$outputsFolder/version.txt")
 task outputVersions() {
     description = 'Prints the versions of wpilib to a file for use by the downstream packaging project'
     group = 'Build'
+    inputs.property('publicationVersion', pubVersion)
     outputs.files(versionFile)
 
     doFirst {
@@ -132,24 +139,30 @@ task outputJavadocJar(type: Jar, dependsOn: javadoc) {
     from javadoc.destinationDir
 }
 
-// Apply template variables from the vendordep file.
-// Replaces ${VARIABLE} with VARIABLE: value in expand()
-task vendordepJson(type: Copy) {
+task vendordepJson {
     description = 'Builds the vendordep json file.'
     group = 'Build'
     
-    from templateVendorFile
-    into "$buildDir/repos/releases/"
-    
-    // This tells Gradle to replace ${version}, etc. inside the file
-    expand(
-        version: pubVersion,
-        groupId: artifactGroupId,
-        artifactId: baseArtifactId
-    )
-    
-    // Ensure the output file is recognized
-    outputs.file("$buildDir/repos/releases/$templateVendorFile")
+    def output = releasesRepo.map { it.file(templateVendorFile) }
+    inputs.file(vendorFile)
+    inputs.property('publicationVersion', pubVersion)
+    inputs.property('localPublication', localVersion.isPresent())
+    outputs.file(output)
+
+    doLast {
+        def definition = new JsonSlurper().parse(vendorFile)
+        definition.version = pubVersion
+        definition.javaDependencies.find {
+            it.groupId == artifactGroupId && it.artifactId == "${baseArtifactId}-java"
+        }.version = pubVersion
+        if (localVersion.isPresent()) {
+            definition.mavenUrls = [releasesRepo.get().asFile.toURI().toString()]
+            definition.jsonUrl = ''
+        }
+        def json = output.get().asFile
+        json.parentFile.mkdirs()
+        json.text = JsonOutput.prettyPrint(JsonOutput.toJson(definition)) + '\n'
+    }
 }
 
 task vendordepJsonZip(type: Zip) {
@@ -186,23 +199,19 @@ build.dependsOn vendordepJsonZip
 
 libraryBuild.dependsOn build
 
-def releasesRepoUrl = "$buildDir/repos/releases"
-
 publishing {
     repositories {
         mavenLocal()
         maven {
             
-            url = releasesRepoUrl
+            url = releasesRepo.get().asFile.toURI()
         }
     }
 }
 
 task cleanReleaseRepo(type: Delete) {
-    delete releasesRepoUrl
+    delete releasesRepo
 }
-
-tasks.matching {it != cleanReleaseRepo}.all {it.dependsOn cleanReleaseRepo}
 
 model {
     publishing {
